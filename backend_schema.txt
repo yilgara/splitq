@@ -1,0 +1,252 @@
+=============================================================
+SPLITQ — BACKEND SCHEMA
+=============================================================
+
+Stack
+-----
+- FastAPI (Python 3.11+) + uvicorn
+- SQLite via SQLModel (SQLAlchemy + Pydantic)
+- Anthropic SDK — Claude (Opus 4.7 default; Sonnet 4.6 in places) with tool use
+- bunq-sdk (Python) — sandbox + prod, best-effort delivery layer
+- argon2-cffi for password hashing
+- python-dotenv for secrets
+- Background asyncio loop (reminder_worker) for auto-nudges + goal warnings
+
+Principle
+---------
+Our DB stores identity, intent, timing, tone, history, and now also
+location + category for splits and a per-user social-spending goal.
+bunq stays source of truth for money (balances, payments). When bunq
+isn't connected, the dashboard falls back to a synthetic €500 baseline
+so the "in account" stat still makes sense locally.
+
+
+=============================================================
+TABLES
+=============================================================
+
+users — Splitq accounts (people who log in)
+-------------------------------------------
+id              uuid pk
+email           text unique
+password_hash   text                      -- argon2
+display_name    text
+avatar_url      text?
+bunq_user_id    text?                     -- from bunq User.id after link
+bunq_api_key    text?                     -- per-user bunq key (TODO: encrypt)
+bunq_context    text?                     -- ApiContext.save() blob (TODO: encrypt)
+created_at      timestamp
+last_login_at   timestamp?
+
+
+sessions — login sessions
+-------------------------
+id              uuid pk
+user_id         fk users
+token_hash      text unique
+expires_at      timestamp
+created_at      timestamp
+user_agent      text?
+
+
+friends — contacts you can split with
+-------------------------------------
+id                uuid pk
+owner_id          fk users                 -- whose friend list
+name              text
+email             text?
+phone             text?
+iban              text?
+bunq_alias        text?                    -- email/phone registered with bunq
+linked_user_id    fk users?                -- set if friend is also on Splitq
+created_at        timestamp
+
+
+splits — one logical event (dinner, trip, hangout)
+--------------------------------------------------
+id              uuid pk
+creator_id      fk users
+title           text                      -- "Dinner at Café de Klos"
+total_amount    float
+currency        text                      -- default "EUR"
+kind            text                      -- "request" | "send"
+receipt_id      text?
+category        text?                     -- food | drinks | fun | shopping
+                                          --  | transport | groceries | rent | other
+location        text?                     -- free-form, e.g. "Café de Klos, Amsterdam"
+lat             float?
+lon             float?
+created_at      timestamp
+
+
+debts — the atomic "X owes Y €N"
+--------------------------------
+id                  uuid pk
+split_id            fk splits?            -- null for standalone debts
+creditor_id         fk users              -- who is owed
+debtor_friend_id    fk friends            -- who owes
+amount              float
+currency            text
+reason              text?                 -- "uber last night"
+status              enum(open, paid, forgiven, written_off, snoozed, declined)
+due_at              timestamp?
+snoozed_until       timestamp?
+bunq_request_id     text?                 -- RequestInquiry id if sent
+bunq_payment_id     text?                 -- Payment id once settled
+nudge_level         int default 0         -- bumped each crossed threshold
+last_nudge_at       timestamp?
+created_at          timestamp
+settled_at          timestamp?
+
+
+notifications — in-app inbox (replaces the old "nudges" log)
+------------------------------------------------------------
+id            uuid pk
+user_id       fk users                    -- recipient
+debt_id       fk debts?                   -- null for non-debt rows (goals)
+kind          text                        -- "incoming_nudge" | "outgoing_nudge"
+                                          --   | "goal_warn" | "goal_over"
+title         text
+body          text                        -- level-tinted copy
+amount        float?
+currency      text?
+nudge_level   int default 0               -- 0..5 ladder snapshot
+created_at    timestamp                   (indexed)
+read_at       timestamp?
+
+Both sides of a nudge get a row: one "outgoing_nudge" for the creditor,
+one "incoming_nudge" for the debtor (only if friends.linked_user_id is
+set). Goal warnings are emitted by the worker and throttled to once
+per 24h per level (warn → over).
+
+
+chat_messages — Claude conversation history per user
+-----------------------------------------------------
+id          uuid pk
+user_id     fk users
+role        text                          -- "user" | "assistant"
+content     text
+has_image   bool default false
+created_at  timestamp                     (indexed)
+
+
+settings — per-user preferences
+-------------------------------
+user_id                 fk users pk
+auto_send_request       bool default false   -- fire bunq request on split create
+nudge_enabled           bool default true
+quiet_hours_start       text?                -- "22:00"
+quiet_hours_end         text?                -- "08:00"
+max_nudge_level         int default 5
+
+-- Social-spending goal (set in Settings page; status surfaced on dashboard)
+monthly_social_budget       float?
+social_categories           text?            -- JSON list, e.g. ["food","drinks"]
+last_goal_warning_at        timestamp?
+last_goal_warning_level     text?            -- "warn" | "over"
+
+
+=============================================================
+KEY RELATIONSHIPS
+=============================================================
+- users 1—N friends              (your contacts)
+- users 1—N debts                (as creditor)
+- friends 1—N debts              (as debtor)
+- splits 1—N debts               (one event → many debts)
+- users 1—N notifications        (inbox)
+- debts 1—N notifications        (escalation trail; nullable for goal rows)
+- users 1—1 settings
+
+
+=============================================================
+NUDGE ESCALATION LADDER
+=============================================================
+Auto-fired by reminder_worker (60s tick). Manual /nudge advances the
+same fields. Tone copy is hard-coded per level (incoming + outgoing
+variants) in routes/debts.py.
+
+L0 → L1   10 min     soft / curious      — "Heads up — €X for {reason}?"
+L1 → L2   1 day      gentle             — "Tiny reminder — €X whenever ✨"
+L2 → L3   3 days     direct             — "Still €X open. Settle today?"
+L3 → L4   7 days     firm               — "A week on €X. Let's close this."
+L4 → L5   14 days    harsh              — "€X. Two weeks. Pay up 🙂"
+L5 → L6   21 days    harsher            — "{Name}. €X. Come on."
+
+Stops when: creditor marks paid, forgives, debtor declines, or bunq
+webhook confirms the request was accepted.
+
+
+=============================================================
+GOAL WATCHER
+=============================================================
+Same worker tick scans every user. compute_goal_status(user) sums their
+share of splits in the configured social_categories over the last 30
+days vs monthly_social_budget. Levels: unset | ok | warn (≥80%) |
+over (≥100%). On warn/over a notification row is created (kind
+"goal_warn" / "goal_over"); throttled to one per 24h per level.
+
+The dashboard suppresses "For You" hangout suggestions while a
+goal_over notification is present (it un-suppresses once spend rolls
+under the cap and the notification ages out / is dismissed).
+
+
+=============================================================
+DESIGN NOTES
+=============================================================
+- Debtor is a friend, not a user. Friends don't need Splitq accounts
+  to owe money. If they sign up later, link via friends.linked_user_id.
+- bunq IDs are nullable. A debt can exist before/without a bunq
+  request — bunq is best-effort delivery layered on in-app
+  notifications.
+- notifications is the audit trail (replaces the old "nudges" table).
+- Sandbox-first: BUNQ_ENV=sandbox → prod via env flag.
+- SQLite migrations are PRAGMA-based (db.py adds new columns
+  in-place via ALTER TABLE if missing).
+
+
+=============================================================
+API SURFACE
+=============================================================
+Auth
+  POST   /api/auth/signup
+  POST   /api/auth/signin
+  POST   /api/auth/signout
+  GET    /api/auth/me
+  POST   /api/auth/profile          -- update display_name / email
+
+Friends
+  GET    /api/friends
+  POST   /api/friends
+  DELETE /api/friends/{id}
+  GET    /api/users/search?q=
+
+Splits & Debts
+  GET    /api/splits?direction=all|i_owe|i_am_owed
+  GET    /api/debts?status=&direction=owed_to_me|i_owe
+  POST   /api/debts/{id}/settle
+  POST   /api/debts/{id}/decline
+  POST   /api/debts/{id}/nudge      -- manual nudge (advances level)
+
+Reminders
+  GET    /api/debts/reminders       -- due-soon list (24h window)
+
+Notifications
+  GET    /api/notifications
+  POST   /api/notifications/{id}/read
+  DELETE /api/notifications/{id}
+  POST   /api/notifications/read-all
+
+Chat (Claude agent)
+  POST   /api/chat                  -- tool-use loop, supports image
+  GET    /api/chat/history
+
+Goals
+  GET    /api/goals/status
+  POST   /api/goals                 -- {monthly_social_budget?, social_categories?}
+
+bunq
+  GET    /api/bunq/status
+  POST   /api/bunq/connect          -- {api_key}
+  POST   /api/bunq/connect-sandbox
+  POST   /api/bunq/topup            -- {amount}  (sandbox only)
+  POST   /api/bunq/disconnect

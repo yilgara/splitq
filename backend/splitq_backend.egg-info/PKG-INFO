@@ -1,0 +1,12 @@
+Metadata-Version: 2.4
+Name: splitq-backend
+Version: 0.1.0
+Summary: Splitq agentic money chat — API
+Requires-Python: >=3.11
+Requires-Dist: fastapi>=0.115
+Requires-Dist: uvicorn[standard]>=0.32
+Requires-Dist: sqlmodel>=0.0.22
+Requires-Dist: argon2-cffi>=23.1
+Requires-Dist: python-dotenv>=1.0
+Requires-Dist: httpx>=0.27
+Requires-Dist: pydantic>=2.9
